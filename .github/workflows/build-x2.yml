@@ -1,5 +1,5 @@
 name: Build LineageOS 21 for Realme X2
-# v6: packages installed BEFORE disk merge (apt died on full root in v5).
+# v7: tolerant per-package apt install (one bad package cannot kill the run).
 # - vendor zip verified BEFORE the long sync (fail early)
 # - sync -j8 (network-bound), one automatic retry
 # - .repo git objects deleted after sync to free disk for out/
@@ -22,14 +22,18 @@ jobs:
         timeout-minutes: 20
         run: |
           export DEBIAN_FRONTEND=noninteractive
-          sudo -E apt-get update -o Acquire::Retries=3
-          sudo -E apt-get install -y --no-install-recommends bc bison build-essential ccache curl flex \
+          df -h / ~
+          sudo -E apt-get update -o Acquire::Retries=3 || true
+          for pkg in bc bison build-essential ccache curl flex \
             g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick \
             lib32readline-dev lib32z1-dev liblz4-tool libncurses5-dev \
             libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush \
             rsync schedtool squashfs-tools xsltproc zip zlib1g-dev \
-            python3-is-python3
-          sudo apt-get clean
+            python3-is-python3 unzip; do
+            sudo -E apt-get install -y --no-install-recommends "$pkg" \
+              || echo "SKIPPED (not available): $pkg"
+          done
+          sudo apt-get clean || true
           sudo rm -rf /var/lib/apt/lists/*
           git config --global user.email "EhasanRiad@users.noreply.github.com"
           git config --global user.name "Ehasan Riad"

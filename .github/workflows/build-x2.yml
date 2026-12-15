@@ -1,5 +1,5 @@
 name: Build LineageOS 21 for Realme X2
-# v8: merged disk mounted at ~/los21 (was workspace-only, root filled).
+# v10: bigger root reserve, vendor zip and TMPDIR on merged disk.
 # - vendor zip verified BEFORE the long sync (fail early)
 # - sync -j8 (network-bound), one automatic retry
 # - .repo git objects deleted after sync to free disk for out/
@@ -43,9 +43,9 @@ jobs:
       - name: Maximize build space
         uses: easimon/maximize-build-space@master
         with:
-          root-reserve-mb: 4096
+          root-reserve-mb: 8192
           build-mount-path: /home/runner/los21
-          swap-size-mb: 8192
+          swap-size-mb: 4096
           remove-dotnet: 'true'
           remove-android: 'true'
           remove-haskell: 'true'
@@ -60,11 +60,13 @@ jobs:
       - name: Fetch and verify vendor tree (before sync)
         run: |
           cd ~/los21
-          curl -fL --retry 3 --retry-delay 5 -o /tmp/vendor.zip \
+          mkdir -p ~/los21/tmp && export TMPDIR=~/los21/tmp
+          df -h / ~/los21
+          curl -fL --retry 3 --retry-delay 5 -o ~/los21/vendor.zip \
             "https://github.com/${{ github.repository }}/releases/download/vendor-v1/vendor_realme_X2-generated.zip"
-          unzip -q -o /tmp/vendor.zip
+          unzip -q -o ~/los21/vendor.zip
           test -f vendor/realme/X2/X2-vendor.mk
-          rm /tmp/vendor.zip
+          rm ~/los21/vendor.zip
           echo "Vendor tree OK: $(find vendor/realme/X2 -type f | wc -l) files"
       - name: Sync LineageOS 21 source (shallow)
         run: |

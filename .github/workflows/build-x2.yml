@@ -1,8 +1,12 @@
 name: Build LineageOS 21 for Realme X2
-# Free-tier attempt: public repo = unlimited Actions minutes.
-# Runner: 4 cores / 16GB RAM, disk expanded by cleanup, 6h job limit.
-# Before running: create a Release tagged "vendor-v1" in this repo and
-# upload vendor_realme_X2-generated.zip as a release asset.
+# v5: fastest safe free-tier build.
+# - vendor zip verified BEFORE the long sync (fail early)
+# - sync -j8 (network-bound), one automatic retry
+# - .repo git objects deleted after sync to free disk for out/
+# - ROM uploaded to a GitHub Release, NOT artifacts
+#   (account artifact quota is full)
+# - build self-stops at 5h35m so ccache save + upload finish
+#   before GitHub's 6h kill; re-run continues from ccache
 on:
   workflow_dispatch:
 permissions:
@@ -17,8 +21,8 @@ jobs:
       - name: Maximize build space
         uses: easimon/maximize-build-space@master
         with:
-          root-reserve-mb: 4096
-          swap-size-mb: 12288
+          root-reserve-mb: 12288
+          swap-size-mb: 8192
           remove-dotnet: 'true'
           remove-android: 'true'
           remove-haskell: 'true'
@@ -35,15 +39,27 @@ jobs:
             libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush \
             rsync schedtool squashfs-tools xsltproc zip zlib1g-dev \
             python3-is-python3
-          mkdir -p ~/bin
-          curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+          mkdir -p ~/bin ~/los21
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
           chmod a+x ~/bin/repo
           git config --global user.email "EhasanRiad@users.noreply.github.com"
           git config --global user.name "Ehasan Riad"
+          df -h / ~
+      - name: Fetch and verify vendor tree (before sync)
+        run: |
+          cd ~/los21
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/vendor.zip \
+            "https://github.com/${{ github.repository }}/releases/download/vendor-v1/vendor_realme_X2-generated.zip"
+          unzip -q -o /tmp/vendor.zip
+          test -f vendor/realme/X2/X2-vendor.mk
+          rm /tmp/vendor.zip
+          echo "Vendor tree OK: $(find vendor/realme/X2 -type f | wc -l) files"
       - name: Sync LineageOS 21 source (shallow)
         run: |
           export PATH=~/bin:$PATH
-          mkdir -p ~/los21 && cd ~/los21
+          cd ~/los21
           repo init -u https://github.com/LineageOS/android.git \
             -b lineage-21.0 --git-lfs --depth=1
           mkdir -p .repo/local_manifests
@@ -55,16 +71,13 @@ jobs:
             <project path="kernel/realme/sm6150" name="Retypolkg/kernel_realme_sm6150" remote="x2-trees" revision="lineage-21" />
           </manifest>
           XML
-          repo sync -c -j4 --force-sync --no-clone-bundle --no-tags
-          df -h .
-      - name: Fetch generated vendor tree
-        run: |
-          cd ~/los21
-          curl -L -o /tmp/vendor.zip \
-            "https://github.com/${{ github.repository }}/releases/download/vendor-v1/vendor_realme_X2-generated.zip"
-          unzip -q -o /tmp/vendor.zip
+          repo sync -c -j8 --force-sync --no-clone-bundle --no-tags \
+            || repo sync -c -j8 --force-sync --no-clone-bundle --no-tags
+          test -f device/realme/X2/lineage_X2.mk
           test -f vendor/realme/X2/X2-vendor.mk
-          rm /tmp/vendor.zip
+          # Git objects are not needed to build; freeing them gives
+          # out/ room and avoids disk-full during compile.
+          rm -rf .repo/projects .repo/project-objects
           df -h .
       - name: Restore ccache (progress from previous runs)
         uses: actions/cache/restore@v4
@@ -79,11 +92,9 @@ jobs:
           export USE_CCACHE=1
           export CCACHE_EXEC=/usr/bin/ccache
           export CCACHE_DIR=~/.ccache
-          ccache -M 8G
+          ccache -M 9G
           ccache -o compression=true
-          # Job budget 5h55m (timeout-minutes above): build stops at
-          # 5h35m from job start, leaving ~20m to upload the ROM and
-          # save ccache before GitHub's 6h hard kill.
+          ccache -o compression_level=1
           DEADLINE=$((JOB_START + 20100))
           REMAIN=$((DEADLINE - $(date +%s)))
           echo "Build time budget: ${REMAIN}s"
@@ -91,12 +102,9 @@ jobs:
             echo "Sync ate the budget; not starting the build this run."
             exit 0
           fi
-          # mka is a shell function from envsetup.sh, so it cannot run
-          # directly under `timeout` (that fails instantly: no such
-          # command). Run the build in its own process group (setsid)
-          # and kill the whole group at the deadline, so ninja/soong
-          # children stop too and the ccache save does not race a
-          # still-running build.
+          # mka is an envsetup shell function, so run the build in
+          # its own process group (setsid) and kill the group at
+          # the deadline; ninja/soong children stop too.
           setsid bash -c 'source build/envsetup.sh && breakfast X2 userdebug && mka bacon -j4' &
           BUILD_PID=$!
           TIMED_OUT=0
@@ -116,27 +124,32 @@ jobs:
           RC=$?
           set -e
           ccache -s || true
+          df -h . || true
           if [ "$TIMED_OUT" -eq 1 ]; then
             echo "Build timed out this run - re-run workflow, ccache continues."
             exit 0
           fi
           exit "$RC"
-      - name: Check ROM zip exists
-        id: check
-        run: |
-          ls -lh ~/los21/out/target/product/X2/lineage-21.0-*-UNOFFICIAL-X2.zip || {
-            echo "ROM not finished this run. ccache will be saved - re-run workflow to continue."
-            exit 1
-          }
-      - name: Upload ROM zip
-        if: steps.check.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: lineage-21-X2
-          path: /home/runner/los21/out/target/product/X2/lineage-21.0-*-UNOFFICIAL-X2.zip
       - name: Save ccache for next run
         if: always()
         uses: actions/cache/save@v4
         with:
           path: ~/.ccache
           key: ccache-x2-${{ github.run_id }}
+      - name: Publish ROM zip to Release (not artifacts)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ZIP=$(ls ~/los21/out/target/product/X2/lineage-21.0-*-UNOFFICIAL-X2.zip 2>/dev/null | head -1)
+          if [ -z "$ZIP" ]; then
+            echo "ROM not finished this run. ccache saved - press Run workflow again to continue."
+            exit 0
+          fi
+          ls -lh "$ZIP"
+          TAG="rom-run-${{ github.run_number }}"
+          gh release create "$TAG" "$ZIP" \
+            --repo "${{ github.repository }}" \
+            --title "LineageOS 21 Realme X2 (run ${{ github.run_number }})" \
+            --notes "Unofficial LineageOS 21 (Android 14) for Realme X2 RMX1991. Flash only after a full TWRP backup." \
+            || gh release upload "$TAG" "$ZIP" --repo "${{ github.repository }}" --clobber
+          echo "ROM published to Release $TAG"
